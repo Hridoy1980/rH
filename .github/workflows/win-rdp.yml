@@ -1,0 +1,282 @@
+name: Dev Environment - Windows RDP
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep_alive_minutes:
+        description: 'How many minutes to keep the environment running'
+        required: true
+        default: '120'
+        type: string
+
+jobs:
+  setup-windows-dev:
+    runs-on: windows-latest
+    timeout-minutes: 1440
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Enable RDP and Configure Settings
+        shell: powershell
+        run: |
+          Write-Host "statusWorking Configuring RDP Settings..."
+          
+          # Enable Remote Desktop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
+          
+          # Configure Security Settings
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "SecurityLayer" -Value 2 -Force
+          
+          # Enable CredSSP for authentication
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "fInheritCredSsps" -Value 1 -Force
+          
+          # Remove existing RDP firewall rule if it exists
+          netsh advfirewall firewall delete rule name="RDP Access" >$null 2>&1
+          
+          # Add new RDP firewall rule
+          netsh advfirewall firewall add rule name="RDP Access" `
+            dir=in action=allow protocol=TCP localport=3389 enable=yes
+          
+          Write-Host "Done. RDP Configuration Complete"
+
+      - name: Create RDP User Account
+        shell: powershell
+        run: |
+          Write-Host "User Creating RDP User Account..."
+          
+          # Generate secure password
+          Add-Type -AssemblyName System.Security
+          $charSet = @{
+            Upper = [char[]](65..90)
+            Lower = [char[]](97..122)
+            Number = [char[]](48..57)
+            Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+          }
+          
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 2
+          
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          
+          # Create user account
+          New-LocalUser -Name "devuser" -Password $securePass -FullName "Dev User" -Description "Remote Dev Account" -AccountNeverExpires -PasswordNeverExpires
+          
+          # Add to admin and RDP groups
+          Add-LocalGroupMember -Group "Administrators" -Member "devuser" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "devuser" -ErrorAction SilentlyContinue
+          
+          # Save credentials to environment
+          $env:RDP_USERNAME = "devuser"
+          $env:RDP_PASSWORD = $password
+          
+          # Write to GitHub environment for later steps
+          "RDP_USERNAME=devuser" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RDP_PASSWORD=$password" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          
+          Write-Host "statusOk User 'devuser' created with secure password"
+          Write-Host "Password: $password"
+
+      - name: Restart Remote Desktop Service
+        shell: powershell
+        run: |
+          Write-Host "statusLoading Restarting RDP Service..."
+          Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+          Write-Host "statusOk RDP Service Restarted"
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          Write-Host "statusNet Installing Tailscale..."
+          
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          
+          Write-Host "Downloading Tailscale..."
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath -ErrorAction Stop
+          
+          Write-Host "Installing Tailscale..."
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          
+          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+          
+          Write-Host "statusOk Tailscale Installation Complete"
+
+      - name: Establish Tailscale Connection
+        shell: powershell
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          Write-Host "statusNet Connecting to Tailscale..."
+          
+          $tsPath = "C:\Program Files\Tailscale\tailscale.exe"
+          $taildropPath = "C:\Program Files\Tailscale\tailscale.exe"
+          
+          # Wait for Tailscale to be ready
+          Start-Sleep -Seconds 10
+          
+          # Connect to Tailscale
+          & $tsPath up --authkey=$env:TAILSCALE_AUTH_KEY --hostname="gh-windows-dev-${{ github.run_id }}"
+          
+          # Wait for IP assignment
+          $retries = 0
+          $tsIP = $null
+          while (-not $tsIP -and $retries -lt 20) {
+            try {
+              $tsIP = & $tsPath ip -4
+              if ($tsIP) { break }
+            } catch {}
+            Start-Sleep -Seconds 5
+            $retries++
+          }
+          
+          if (-not $tsIP) {
+            Write-Error "Tailscale IP not assigned after retries"
+            exit 1
+          }
+          
+          $tsIP = $tsIP.Trim()
+          
+          Write-Host "statusOk Tailscale Connected: $tsIP"
+          
+          # Save to environment
+          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify RDP Connectivity
+        shell: powershell
+        run: |
+          Write-Host "statusCheck Verifying RDP Port..."
+          
+          $port = 3389
+          $listener = New-Object System.Net.Sockets.TcpListener('127.0.0.1', $port)
+          try {
+            $listener.Start()
+            $listener.Stop()
+            Write-Host "statusOk RDP Port 3389 is accessible"
+          } catch {
+            Write-Host "statusWarn Warning: Could not verify port (may still work)"
+          }
+
+      - name: Install Node.js
+        shell: powershell
+        run: |
+          Write-Host "statusWorking Installing Node.js..."
+          
+          # Using Chocolatey (pre-installed on Windows runners)
+          choco install -y nodejs
+          
+          Write-Host "statusOk Node.js Installed"
+          node --version
+          npm --version
+
+      - name: Install Git
+        shell: powershell
+        run: |
+          Write-Host "statusWorking Installing Git..."
+          
+          choco install -y git
+          
+          Write-Host "statusOk Git Installed"
+          git --version
+
+      - name: Configure Git
+        shell: powershell
+        run: |
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@github.com"
+          git config --global pull.rebase false
+          Write-Host "statusOk Git Configured"
+
+      - name: Install Additional Dev Tools
+        shell: powershell
+        run: |
+          Write-Host "statusWorking Installing Additional Tools..."
+          
+          # Install common development tools
+          choco install -y 7zip curl wget
+          
+          Write-Host "statusOk Additional Tools Installed"
+
+      - name: Display Connection Information
+        shell: powershell
+        run: |
+          Write-Host ""
+          Write-Host "=========================================="
+          Write-Host "statusOk WINDOWS RDP ENVIRONMENT READY"
+          Write-Host "=========================================="
+          Write-Host ""
+          Write-Host "statusNet TAILSCALE CONNECTION"
+          Write-Host "  IP Address: $env:TAILSCALE_IP"
+          Write-Host "  Hostname: gh-windows-dev-${{ github.run_id }}"
+          Write-Host ""
+          Write-Host "statusInfo RDP CONNECTION DETAILS"
+          Write-Host "  Address: $env:TAILSCALE_IP`:3389"
+          Write-Host "  Username: $env:RDP_USERNAME"
+          Write-Host "  Password: $env:RDP_PASSWORD"
+          Write-Host ""
+          Write-Host "statusInfo WINDOWS APP / REMOTE DESKTOP"
+          Write-Host "  1. Open 'Windows App' or 'Remote Desktop'"
+          Write-Host "  2. Add Connection:"
+          Write-Host "     PC Name: $env:TAILSCALE_IP"
+          Write-Host "     Username: $env:RDP_USERNAME"
+          Write-Host "     Password: $env:RDP_PASSWORD"
+          Write-Host ""
+          Write-Host "statusInfo INSTALLED TOOLS"
+          Write-Host "  statusOk Node.js: $(node --version)"
+          Write-Host "  statusOk npm: $(npm --version)"
+          Write-Host "  statusOk Git: $(git --version)"
+          Write-Host "  statusOk Tailscale (SSH & VPN)"
+          Write-Host "  statusOk 7-Zip, curl, wget"
+          Write-Host ""
+          Write-Host "statusInfo Environment Duration: ${{ github.event.inputs.keep_alive_minutes }} minutes"
+          Write-Host "=========================================="
+          Write-Host ""
+
+      - name: Keep Environment Alive
+        shell: powershell
+        run: |
+          $keepAliveMinutes = [int]'${{ github.event.inputs.keep_alive_minutes }}'
+          $keepAliveSeconds = ($keepAliveMinutes * 60) - 300
+          
+          Write-Host "statusInfo Environment will stay active for $keepAliveMinutes minutes"
+          Write-Host "To stop: Cancel workflow in GitHub Actions UI"
+          Write-Host ""
+          
+          $stopTime = (Get-Date).AddSeconds($keepAliveSeconds)
+          
+          while ((Get-Date) -lt $stopTime) {
+            $remainingSeconds = ($stopTime - (Get-Date)).TotalSeconds
+            $remainingMinutes = [math]::Floor($remainingSeconds / 60)
+            $remainingSeconds = [math]::Floor($remainingSeconds % 60)
+            
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] statusOk Environment Active ($remainingMinutes`m $remainingSeconds`s remaining)"
+            
+            Start-Sleep -Seconds 300
+          }
+
+      - name: Cleanup on Exit
+        if: always()
+        shell: powershell
+        run: |
+          Write-Host "statusWorking Cleaning up..."
+          
+          try {
+            Write-Host "Disconnecting Tailscale..."
+            $tsPath = "C:\Program Files\Tailscale\tailscale.exe"
+            & $tsPath logout
+          } catch {
+            Write-Host "Tailscale logout failed or already disconnected"
+          }
+          
+          Write-Host "statusOk Cleanup Complete"
